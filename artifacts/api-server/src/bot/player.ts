@@ -1,4 +1,4 @@
-import { type Bot, InputFile } from "grammy";
+import { type Bot, InputFile, InlineKeyboard } from "grammy";
 import { exec } from "child_process";
 import { promisify } from "util";
 import { unlink, existsSync } from "fs";
@@ -13,6 +13,9 @@ import {
 import { logger } from "../lib/logger.js";
 
 const execAsync = promisify(exec);
+
+/** Maps `chatId:messageId` → Track so the ❤️ callback can find the track. */
+export const trackByMessage = new Map<string, Track>();
 
 export function escMd(text: string): string {
   return text.replace(/[_*[\]()~`>#+\-=|{}.!\\]/g, "\\$&");
@@ -128,10 +131,13 @@ export async function playNext(bot: Bot, chatId: number): Promise<void> {
     await bot.api.deleteMessage(chatId, statusMsgId).catch(() => {});
     statusMsgId = null;
 
-    await bot.api.sendAudio(chatId, new InputFile(filePath), {
+    const loveKeyboard = new InlineKeyboard().text("❤️", `love:${chatId}`);
+    const audioMsg = await bot.api.sendAudio(chatId, new InputFile(filePath), {
       title: track.title,
       duration: track.duration,
+      reply_markup: loveKeyboard,
     });
+    trackByMessage.set(`${chatId}:${audioMsg.message_id}`, track);
   } catch (err) {
     logger.error({ err, url: track.url }, "Failed to play track");
     if (statusMsgId) await bot.api.deleteMessage(chatId, statusMsgId).catch(() => {});

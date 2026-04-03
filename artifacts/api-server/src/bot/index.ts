@@ -9,7 +9,7 @@ import {
   type Track,
   formatDuration,
 } from "./queue.js";
-import { searchYouTube, playNext, escMd } from "./player.js";
+import { searchYouTube, playNext, escMd, trackByMessage } from "./player.js";
 import { addLike, removeLike, getLikes, isLiked, clearLikes } from "./likes.js";
 
 const token = process.env["TELEGRAM_BOT_TOKEN"];
@@ -143,6 +143,27 @@ bot.command("like", async (ctx) => {
   } else {
     addLike(userId, track);
     await ctx.reply(`❤️ Added to My List: *${escMd(track.title)}*`, { parse_mode: "MarkdownV2" });
+  }
+});
+
+// ❤️ button on audio messages
+bot.callbackQuery(/^love:(-?\d+)$/, async (ctx) => {
+  const { id: userId } = resolveUser(ctx);
+  const chatId = ctx.chat!.id;
+  const msgId = ctx.callbackQuery.message?.message_id;
+  if (!msgId) { await ctx.answerCallbackQuery("Couldn't find this track."); return; }
+
+  const track = trackByMessage.get(`${chatId}:${msgId}`);
+  if (!track) { await ctx.answerCallbackQuery("Track info expired."); return; }
+
+  if (isLiked(userId, track.url)) {
+    removeLike(userId, track.url);
+    await ctx.editMessageReplyMarkup({ reply_markup: new InlineKeyboard().text("🤍", `love:${chatId}`) });
+    await ctx.answerCallbackQuery("💔 Removed from My List");
+  } else {
+    addLike(userId, track);
+    await ctx.editMessageReplyMarkup({ reply_markup: new InlineKeyboard().text("❤️", `love:${chatId}`) });
+    await ctx.answerCallbackQuery("❤️ Added to My List!");
   }
 });
 
