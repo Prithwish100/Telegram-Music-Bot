@@ -1,4 +1,4 @@
-import { type Bot, InputFile, InlineKeyboard } from "grammy";
+import { type Bot, InputFile } from "grammy";
 import { exec } from "child_process";
 import { promisify } from "util";
 import { unlink, existsSync } from "fs";
@@ -6,161 +6,38 @@ import path from "path";
 import os from "os";
 import {
   type Track,
-  type ChatState,
   getState,
   advanceQueue,
-  formatDuration,
   extractVideoId,
 } from "./queue.js";
 import { logger } from "../lib/logger.js";
 
 const execAsync = promisify(exec);
 
-interface PlayerCard {
-  messageId: number;
-  isPhoto: boolean;
-}
-
-export const playerCards = new Map<number, PlayerCard>();
-const progressTimers = new Map<number, NodeJS.Timeout>();
-
 export function escMd(text: string): string {
   return text.replace(/[_*[\]()~`>#+\-=|{}.!\\]/g, "\\$&");
 }
 
-function buildProgressBar(current: number, total: number): string {
-  const len = 17;
-  const pct = total > 0 ? current / total : 0;
-  const filled = Math.min(Math.round(pct * len), len);
-  return "▬".repeat(filled) + "🔘" + "▬".repeat(len - filled);
+function getThumbUrl(track: Track): string {
+  const id = track.videoId || extractVideoId(track.url);
+  return id ? `https://img.youtube.com/vi/${id}/hqdefault.jpg` : track.thumbnail;
 }
 
-export function buildPlayerCaption(track: Track, state: ChatState): string {
-  const elapsed =
-    state.playStartTime > 0
-      ? Math.min(Math.floor((Date.now() - state.playStartTime) / 1000), track.duration)
-      : 0;
-  const bar = buildProgressBar(elapsed, track.duration);
-  const elapsedStr = formatDuration(elapsed);
-  const badge = state.loop ? " 🔁" : state.loopQueue ? " 🔂" : "";
-
+function buildCaption(track: Track, position: number, total: number): string {
   return (
-    `🎵 *Now Playing*${escMd(badge)}\n\n` +
-    `*${escMd(track.title)}*\n\n` +
-    `${bar}\n` +
-    `\`${escMd(elapsedStr)}\` ╱ \`${escMd(track.durationStr)}\`\n\n` +
-    `👤 ${escMd(track.requestedByName)}  ·  📋 ${state.currentIndex + 1}/${state.queue.length}`
+    `🎵 *${escMd(track.title)}*\n` +
+    `⏱ ${escMd(track.durationStr)}  ·  ${position + 1}/${total}\n` +
+    `👤 ${escMd(track.requestedByName)}`
   );
 }
 
-export function buildPlayerKeyboard(state: ChatState): InlineKeyboard {
-  const hasPrev = state.currentIndex > 0;
-  return new InlineKeyboard()
-    .text(hasPrev ? "⏮" : "·", hasPrev ? "prev" : "noop")
-    .text("⏭", "skip")
-    .text("⏹", "stop")
-    .row()
-    .text("❤️", "like")
-    .text(state.loop ? "🔁 ON" : "🔁", "loop")
-    .text(state.loopQueue ? "🔂 ON" : "🔂", "loopqueue")
-    .text("🔀", "shuffle")
-    .row()
-    .text(`📋  Queue (${state.queue.length})`, "queue");
-}
-
-function getThumbUrl(track: Track): string {
-  const id = track.videoId || extractVideoId(track.url);
-  return id
-    ? `https://img.youtube.com/vi/${id}/hqdefault.jpg`
-    : track.thumbnail;
-}
-
-export async function showPlayerCard(bot: Bot, chatId: number, track: Track): Promise<void> {
-  const state = getState(chatId);
-  const caption = buildPlayerCaption(track, state);
-  const keyboard = buildPlayerKeyboard(state);
+export async function showNowPlaying(bot: Bot, chatId: number, track: Track, position: number, total: number): Promise<void> {
+  const caption = buildCaption(track, position, total);
   const thumbUrl = getThumbUrl(track);
-  const existing = playerCards.get(chatId);
-
-  if (existing) {
-    try {
-      await bot.api.editMessageMedia(
-        chatId,
-        existing.messageId,
-        { type: "photo", media: thumbUrl, caption, parse_mode: "MarkdownV2" },
-        { reply_markup: keyboard }
-      );
-      return;
-    } catch {
-      await bot.api.deleteMessage(chatId, existing.messageId).catch(() => {});
-      playerCards.delete(chatId);
-    }
-  }
-
   try {
-    const msg = await bot.api.sendPhoto(chatId, thumbUrl, {
-      caption,
-      parse_mode: "MarkdownV2",
-      reply_markup: keyboard,
-    });
-    playerCards.set(chatId, { messageId: msg.message_id, isPhoto: true });
+    await bot.api.sendPhoto(chatId, thumbUrl, { caption, parse_mode: "MarkdownV2" });
   } catch {
-    const msg = await bot.api.sendMessage(chatId, caption, {
-      parse_mode: "MarkdownV2",
-      reply_markup: keyboard,
-    });
-    playerCards.set(chatId, { messageId: msg.message_id, isPhoto: false });
-  }
-}
-
-export async function updatePlayerCard(bot: Bot, chatId: number): Promise<void> {
-  const state = getState(chatId);
-  if (!state.isPlaying) return;
-  const track = state.queue[state.currentIndex];
-  if (!track) return;
-  const card = playerCards.get(chatId);
-  if (!card) return;
-  const caption = buildPlayerCaption(track, state);
-  const keyboard = buildPlayerKeyboard(state);
-  try {
-    await bot.api.editMessageCaption(chatId, card.messageId, {
-      caption,
-      parse_mode: "MarkdownV2",
-      reply_markup: keyboard,
-    });
-  } catch {}
-}
-
-export function startProgressTimer(bot: Bot, chatId: number): void {
-  stopProgressTimer(chatId);
-  const timer = setInterval(() => {
-    const state = getState(chatId);
-    if (!state.isPlaying) { stopProgressTimer(chatId); return; }
-    updatePlayerCard(bot, chatId).catch(() => {});
-  }, 12000);
-  progressTimers.set(chatId, timer);
-}
-
-export function stopProgressTimer(chatId: number): void {
-  const t = progressTimers.get(chatId);
-  if (t) { clearInterval(t); progressTimers.delete(chatId); }
-}
-
-export async function clearPlayerCard(bot: Bot, chatId: number, message: string): Promise<void> {
-  stopProgressTimer(chatId);
-  const card = playerCards.get(chatId);
-  if (card) {
-    try {
-      await bot.api.editMessageCaption(chatId, card.messageId, {
-        caption: message,
-        reply_markup: new InlineKeyboard(),
-      });
-    } catch {
-      await bot.api.sendMessage(chatId, message).catch(() => {});
-    }
-    playerCards.delete(chatId);
-  } else {
-    await bot.api.sendMessage(chatId, message).catch(() => {});
+    await bot.api.sendMessage(chatId, caption, { parse_mode: "MarkdownV2" }).catch(() => {});
   }
 }
 
@@ -222,9 +99,8 @@ export async function downloadTrack(url: string): Promise<string> {
 }
 
 /**
- * Plays the track at state.currentIndex.
- * Callers must set state.currentIndex before calling this.
- * After the track is sent, automatically advances to next.
+ * Plays the track at state.currentIndex, then auto-advances.
+ * Caller must set state.currentIndex before calling.
  */
 export async function playNext(bot: Bot, chatId: number): Promise<void> {
   const state = getState(chatId);
@@ -232,14 +108,13 @@ export async function playNext(bot: Bot, chatId: number): Promise<void> {
 
   if (!track) {
     state.isPlaying = false;
-    await clearPlayerCard(bot, chatId, "✅ Queue finished! Just type a song name to play more.");
+    await bot.api.sendMessage(chatId, "✅ Queue finished! Just type a song name to play more.").catch(() => {});
     return;
   }
 
   state.isPlaying = true;
-  state.playStartTime = 0;
 
-  await showPlayerCard(bot, chatId, track);
+  await showNowPlaying(bot, chatId, track, state.currentIndex, state.queue.length);
 
   let filePath: string | null = null;
   let statusMsgId: number | null = null;
@@ -253,19 +128,13 @@ export async function playNext(bot: Bot, chatId: number): Promise<void> {
     await bot.api.deleteMessage(chatId, statusMsgId).catch(() => {});
     statusMsgId = null;
 
-    state.playStartTime = Date.now();
-    startProgressTimer(bot, chatId);
-
     await bot.api.sendAudio(chatId, new InputFile(filePath), {
       title: track.title,
       duration: track.duration,
     });
-
-    stopProgressTimer(chatId);
   } catch (err) {
     logger.error({ err, url: track.url }, "Failed to play track");
     if (statusMsgId) await bot.api.deleteMessage(chatId, statusMsgId).catch(() => {});
-    stopProgressTimer(chatId);
     await bot.api.sendMessage(chatId, `❌ Could not load "${track.title}" — skipping.`).catch(() => {});
   } finally {
     if (filePath && existsSync(filePath)) unlink(filePath, () => {});
@@ -278,6 +147,6 @@ export async function playNext(bot: Bot, chatId: number): Promise<void> {
     await playNext(bot, chatId);
   } else {
     state.isPlaying = false;
-    await clearPlayerCard(bot, chatId, "✅ Queue finished! Just type a song name to play more.");
+    await bot.api.sendMessage(chatId, "✅ Queue finished! Just type a song name to play more.").catch(() => {});
   }
 }
