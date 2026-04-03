@@ -46,40 +46,20 @@ export function getCurrentTrack(chatId: number): Track | null {
   return state.queue[state.currentIndex] ?? null;
 }
 
-export function getNextTrack(chatId: number): Track | null {
+/** Advances currentIndex to the next track and returns it, or null if queue ended. */
+export function advanceQueue(chatId: number): Track | null {
   const state = getState(chatId);
   if (state.loop && state.currentIndex >= 0) {
     return state.queue[state.currentIndex] ?? null;
   }
-  const nextIndex = state.currentIndex + 1;
-  if (nextIndex < state.queue.length) {
-    state.currentIndex = nextIndex;
-    return state.queue[nextIndex] ?? null;
+  const next = state.currentIndex + 1;
+  if (next < state.queue.length) {
+    state.currentIndex = next;
+    return state.queue[next] ?? null;
   }
   if (state.loopQueue && state.queue.length > 0) {
     state.currentIndex = 0;
     return state.queue[0] ?? null;
-  }
-  return null;
-}
-
-export function skipTrack(chatId: number): void {
-  const state = getState(chatId);
-  const nextIndex = state.currentIndex + 1;
-  if (nextIndex < state.queue.length) {
-    state.currentIndex = nextIndex;
-  } else {
-    state.currentIndex = state.queue.length;
-    state.isPlaying = false;
-  }
-}
-
-export function prevTrack(chatId: number): Track | null {
-  const state = getState(chatId);
-  const prevIndex = state.currentIndex - 1;
-  if (prevIndex >= 0) {
-    state.currentIndex = prevIndex;
-    return state.queue[prevIndex] ?? null;
   }
   return null;
 }
@@ -96,12 +76,12 @@ export function clearQueue(chatId: number): void {
 
 export function shuffleQueue(chatId: number): void {
   const state = getState(chatId);
-  const remaining = state.queue.slice(state.currentIndex + 1);
-  for (let i = remaining.length - 1; i > 0; i--) {
+  const upcoming = state.queue.slice(state.currentIndex + 1);
+  for (let i = upcoming.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
-    [remaining[i], remaining[j]] = [remaining[j]!, remaining[i]!];
+    [upcoming[i], upcoming[j]] = [upcoming[j]!, upcoming[i]!];
   }
-  state.queue = [...state.queue.slice(0, state.currentIndex + 1), ...remaining];
+  state.queue = [...state.queue.slice(0, state.currentIndex + 1), ...upcoming];
 }
 
 export function formatDuration(seconds: number): string {
