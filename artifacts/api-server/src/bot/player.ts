@@ -6,33 +6,214 @@ import path from "path";
 import os from "os";
 import {
   type Track,
+  type ChatState,
   getState,
   getNextTrack,
   formatDuration,
+  extractVideoId,
 } from "./queue.js";
 import { logger } from "../lib/logger.js";
 
 const execAsync = promisify(exec);
 
-const playingMessages = new Map<number, number>();
+interface PlayerCard {
+  messageId: number;
+  isPhoto: boolean;
+}
+
+export const playerCards = new Map<number, PlayerCard>();
+const progressTimers = new Map<number, NodeJS.Timeout>();
+
+export const playingMessages = playerCards;
+
+export function escMd(text: string): string {
+  return text.replace(/[_*[\]()~`>#+\-=|{}.!\\]/g, "\\$&");
+}
+
+function buildProgressBar(current: number, total: number): string {
+  const len = 17;
+  const filled = total > 0 ? Math.round((current / total) * len) : 0;
+  const clipped = Math.min(filled, len);
+  return "▬".repeat(clipped) + "🔘" + "▬".repeat(len - clipped);
+}
+
+function buildPlayerCaption(track: Track, state: ChatState): string {
+  const elapsed = state.playStartTime > 0
+    ? Math.min(Math.floor((Date.now() - state.playStartTime) / 1000), track.duration)
+    : 0;
+  const bar = buildProgressBar(elapsed, track.duration);
+  const elapsedStr = formatDuration(elapsed);
+  const qPos = state.currentIndex + 1;
+  const qTotal = state.queue.length;
+
+  const loopBadge = state.loop ? " 🔁" : state.loopQueue ? " 🔂" : "";
+
+  return (
+    `🎵 *Now Playing*${escMd(loopBadge)}\n\n` +
+    `*${escMd(track.title)}*\n\n` +
+    `${bar}\n` +
+    `\`${escMd(elapsedStr)}\` ╱ \`${escMd(track.durationStr)}\`\n\n` +
+    `👤 ${escMd(track.requestedByName)}  ·  📋 ${qPos}/${qTotal}`
+  );
+}
+
+function buildPlayerKeyboard(state: ChatState): InlineKeyboard {
+  const hasPrev = state.currentIndex > 0;
+  const hasNext = state.currentIndex < state.queue.length - 1 || state.loopQueue;
+
+  return new InlineKeyboard()
+    .text(hasPrev ? "⏮" : "·", hasPrev ? "prev" : "noop")
+    .text("⏭", "skip")
+    .text("⏹", "stop")
+    .row()
+    .text(state.loop ? "🔁 ON" : "🔁", "loop")
+    .text(state.loopQueue ? "🔂 ON" : "🔂", "loopqueue")
+    .text("🔀", "shuffle")
+    .row()
+    .text(`📋 Queue  (${state.queue.length} tracks)`, "queue");
+}
+
+function getThumbUrl(track: Track): string {
+  const id = track.videoId || extractVideoId(track.url);
+  if (id) return `https://img.youtube.com/vi/${id}/hqdefault.jpg`;
+  return track.thumbnail;
+}
+
+export async function showPlayerCard(
+  bot: Bot,
+  chatId: number,
+  track: Track
+): Promise<void> {
+  const state = getState(chatId);
+  const caption = buildPlayerCaption(track, state);
+  const keyboard = buildPlayerKeyboard(state);
+  const thumbUrl = getThumbUrl(track);
+
+  const existing = playerCards.get(chatId);
+
+  if (existing) {
+    try {
+      if (existing.isPhoto) {
+        await bot.api.editMessageMedia(
+          chatId,
+          existing.messageId,
+          { type: "photo", media: thumbUrl, caption, parse_mode: "MarkdownV2" },
+          { reply_markup: keyboard }
+        );
+        return;
+      }
+    } catch {
+      await bot.api.deleteMessage(chatId, existing.messageId).catch(() => {});
+      playerCards.delete(chatId);
+    }
+  }
+
+  try {
+    const msg = await bot.api.sendPhoto(chatId, thumbUrl, {
+      caption,
+      parse_mode: "MarkdownV2",
+      reply_markup: keyboard,
+    });
+    playerCards.set(chatId, { messageId: msg.message_id, isPhoto: true });
+  } catch {
+    const msg = await bot.api.sendMessage(chatId, caption, {
+      parse_mode: "MarkdownV2",
+      reply_markup: keyboard,
+    });
+    playerCards.set(chatId, { messageId: msg.message_id, isPhoto: false });
+  }
+}
+
+export async function updatePlayerProgress(bot: Bot, chatId: number): Promise<void> {
+  const state = getState(chatId);
+  if (!state.isPlaying) return;
+  const track = state.queue[state.currentIndex];
+  if (!track) return;
+  const card = playerCards.get(chatId);
+  if (!card) return;
+
+  const caption = buildPlayerCaption(track, state);
+  const keyboard = buildPlayerKeyboard(state);
+
+  try {
+    await bot.api.editMessageCaption(chatId, card.messageId, {
+      caption,
+      parse_mode: "MarkdownV2",
+      reply_markup: keyboard,
+    });
+  } catch {
+  }
+}
+
+export function startProgressTimer(bot: Bot, chatId: number): void {
+  stopProgressTimer(chatId);
+  const timer = setInterval(async () => {
+    const state = getState(chatId);
+    if (!state.isPlaying) {
+      stopProgressTimer(chatId);
+      return;
+    }
+    await updatePlayerProgress(bot, chatId).catch(() => {});
+  }, 12000);
+  progressTimers.set(chatId, timer);
+}
+
+export function stopProgressTimer(chatId: number): void {
+  const timer = progressTimers.get(chatId);
+  if (timer) {
+    clearInterval(timer);
+    progressTimers.delete(chatId);
+  }
+}
+
+export async function clearPlayerCard(bot: Bot, chatId: number, message: string): Promise<void> {
+  stopProgressTimer(chatId);
+  const card = playerCards.get(chatId);
+  if (card) {
+    try {
+      if (card.isPhoto) {
+        await bot.api.editMessageCaption(chatId, card.messageId, {
+          caption: message,
+          reply_markup: new InlineKeyboard(),
+        });
+      } else {
+        await bot.api.editMessageText(chatId, card.messageId, message, {
+          reply_markup: new InlineKeyboard(),
+        });
+      }
+    } catch {
+      await bot.api.sendMessage(chatId, message).catch(() => {});
+    }
+    playerCards.delete(chatId);
+  } else {
+    await bot.api.sendMessage(chatId, message).catch(() => {});
+  }
+}
 
 export async function searchYouTube(query: string): Promise<Track[]> {
   const { search } = await import("play-dl");
   const results = await search(query, { source: { youtube: "video" }, limit: 5 });
-  return results.map((v) => ({
-    title: v.title ?? "Unknown",
-    url: v.url,
-    duration: v.durationInSec ?? 0,
-    durationStr: v.durationRaw ?? "0:00",
-    thumbnail: v.thumbnails?.[0]?.url ?? "",
-    requestedBy: "",
-    requestedByName: "",
-  }));
+  return results.map((v) => {
+    const url = v.url;
+    const videoId = extractVideoId(url);
+    const thumbs = v.thumbnails ?? [];
+    const thumbnail = thumbs[thumbs.length - 1]?.url ?? thumbs[0]?.url ?? "";
+    return {
+      title: v.title ?? "Unknown",
+      url,
+      videoId,
+      duration: v.durationInSec ?? 0,
+      durationStr: v.durationRaw ?? "0:00",
+      thumbnail,
+      requestedBy: "",
+      requestedByName: "",
+    };
+  });
 }
 
 async function tryYtDlp(): Promise<boolean> {
   try {
-    await execAsync("yt-dlp --version");
+    await execAsync("yt-dlp --version", { timeout: 5000 });
     return true;
   } catch {
     return false;
@@ -42,17 +223,17 @@ async function tryYtDlp(): Promise<boolean> {
 async function downloadAudioYtDlp(url: string): Promise<string> {
   const base = path.join(os.tmpdir(), `tg_music_${Date.now()}`);
   const cmd = `yt-dlp -x --audio-format mp3 --audio-quality 128K -o "${base}.%(ext)s" --no-playlist "${url}"`;
-  logger.info({ url }, "Downloading audio via yt-dlp");
+  logger.info({ url }, "Downloading via yt-dlp");
   await execAsync(cmd, { timeout: 120000 });
   if (existsSync(`${base}.mp3`)) return `${base}.mp3`;
-  throw new Error("yt-dlp: output file not found");
+  throw new Error("yt-dlp output not found");
 }
 
 async function downloadAudioFallback(url: string): Promise<string> {
   const { stream: playStream } = await import("play-dl");
   const ffmpeg = (await import("fluent-ffmpeg")).default;
   const tmpFile = path.join(os.tmpdir(), `tg_music_${Date.now()}.mp3`);
-  logger.info({ url }, "Downloading audio via play-dl + ffmpeg");
+  logger.info({ url }, "Downloading via play-dl + ffmpeg");
   const audioStream = await playStream(url, { quality: 2 });
   return new Promise<string>((resolve, reject) => {
     ffmpeg(audioStream.stream)
@@ -67,75 +248,7 @@ async function downloadAudioFallback(url: string): Promise<string> {
 
 export async function downloadTrack(url: string): Promise<string> {
   const hasYtDlp = await tryYtDlp();
-  if (hasYtDlp) {
-    return downloadAudioYtDlp(url);
-  }
-  return downloadAudioFallback(url);
-}
-
-function playerKeyboard(): InlineKeyboard {
-  return new InlineKeyboard()
-    .text("⏭ Skip", "skip")
-    .text("⏹ Stop", "stop")
-    .row()
-    .text("📋 Queue", "queue")
-    .text("🔀 Shuffle", "shuffle")
-    .row()
-    .text("🔁 Loop", "loop")
-    .text("🔂 Loop Queue", "loopqueue");
-}
-
-export function escMd(text: string): string {
-  return text.replace(/[_*[\]()~`>#+\-=|{}.!\\]/g, "\\$&");
-}
-
-function buildProgressBar(current: number, total: number): string {
-  const len = 20;
-  const filled = total > 0 ? Math.round((current / total) * len) : 0;
-  return "▬".repeat(filled) + "🔘" + "▬".repeat(len - filled);
-}
-
-export async function sendNowPlaying(
-  bot: Bot,
-  chatId: number,
-  track: Track,
-  position: number,
-  total: number
-): Promise<void> {
-  const bar = buildProgressBar(0, track.duration);
-  const text =
-    `🎵 *Now Playing*\n\n` +
-    `*${escMd(track.title)}*\n` +
-    `⏱ ${escMd(track.durationStr)}  •  Track ${position + 1}/${total}\n` +
-    `👤 Requested by ${escMd(track.requestedByName)}\n\n` +
-    `${bar}`;
-
-  try {
-    const old = playingMessages.get(chatId);
-    if (old) {
-      await bot.api.deleteMessage(chatId, old).catch(() => {});
-    }
-    const msg = await bot.api.sendMessage(chatId, text, {
-      parse_mode: "MarkdownV2",
-      reply_markup: playerKeyboard(),
-    });
-    playingMessages.set(chatId, msg.message_id);
-  } catch (err) {
-    logger.error({ err }, "sendNowPlaying error");
-  }
-}
-
-export async function sendAudioFile(
-  bot: Bot,
-  chatId: number,
-  track: Track,
-  filePath: string
-): Promise<void> {
-  await bot.api.sendAudio(chatId, new InputFile(filePath), {
-    title: track.title,
-    duration: track.duration,
-    caption: `🎵 ${track.title}`,
-  });
+  return hasYtDlp ? downloadAudioYtDlp(url) : downloadAudioFallback(url);
 }
 
 export async function playNext(bot: Bot, chatId: number): Promise<void> {
@@ -144,44 +257,40 @@ export async function playNext(bot: Bot, chatId: number): Promise<void> {
 
   if (!track) {
     state.isPlaying = false;
-    const old = playingMessages.get(chatId);
-    if (old) {
-      await bot.api
-        .editMessageText(
-          chatId,
-          old,
-          "✅ Queue finished\\! Use /play to add more songs\\.",
-          { parse_mode: "MarkdownV2" }
-        )
-        .catch(() => {});
-      playingMessages.delete(chatId);
-    } else {
-      await bot.api
-        .sendMessage(chatId, "✅ Queue finished\\! Use /play to add more songs\\.", {
-          parse_mode: "MarkdownV2",
-        })
-        .catch(() => {});
-    }
+    await clearPlayerCard(bot, chatId, "✅ Queue finished! Just type a song name to play more.");
     return;
   }
 
   state.isPlaying = true;
-  await sendNowPlaying(bot, chatId, track, state.currentIndex, state.queue.length);
+  state.playStartTime = 0;
+
+  await showPlayerCard(bot, chatId, track);
 
   let filePath: string | null = null;
+  let statusMsgId: number | null = null;
+
   try {
-    const statusMsg = await bot.api.sendMessage(chatId, "⏳ Fetching track, please wait...");
+    const statusMsg = await bot.api.sendMessage(chatId, "⏳ Fetching track…");
+    statusMsgId = statusMsg.message_id;
     filePath = await downloadTrack(track.url);
-    await bot.api.deleteMessage(chatId, statusMsg.message_id).catch(() => {});
-    await sendAudioFile(bot, chatId, track, filePath);
+    await bot.api.deleteMessage(chatId, statusMsgId).catch(() => {});
+    statusMsgId = null;
+
+    state.playStartTime = Date.now();
+    startProgressTimer(bot, chatId);
+
+    await bot.api.sendAudio(chatId, new InputFile(filePath), {
+      title: track.title,
+      duration: track.duration,
+    });
+
+    stopProgressTimer(chatId);
   } catch (err) {
     logger.error({ err, url: track.url }, "Failed to play track");
+    if (statusMsgId) await bot.api.deleteMessage(chatId, statusMsgId).catch(() => {});
+    stopProgressTimer(chatId);
     await bot.api
-      .sendMessage(
-        chatId,
-        `❌ Failed to load *${escMd(track.title)}*\\. Skipping to next\\.`,
-        { parse_mode: "MarkdownV2" }
-      )
+      .sendMessage(chatId, `❌ Could not load "${track.title}" — skipping.`)
       .catch(() => {});
   } finally {
     if (filePath && existsSync(filePath)) {
@@ -193,14 +302,3 @@ export async function playNext(bot: Bot, chatId: number): Promise<void> {
     await playNext(bot, chatId);
   }
 }
-
-export async function startPlayback(bot: Bot, chatId: number): Promise<void> {
-  const state = getState(chatId);
-  if (state.isPlaying) return;
-  if (state.queue.length === 0) return;
-  if (state.currentIndex < 0) state.currentIndex = 0;
-  state.isPlaying = true;
-  await playNext(bot, chatId);
-}
-
-export { playingMessages };
